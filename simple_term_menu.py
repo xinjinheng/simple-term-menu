@@ -159,6 +159,10 @@ class BoxDrawingCharacters:
 
 
 class TerminalMenu:
+    # 布局模式
+    LAYOUT_LIST = "list"
+    LAYOUT_GRID = "grid"
+    
     class Search:
         def __init__(
             self,
@@ -630,7 +634,12 @@ class TerminalMenu:
         status_bar: Optional[Union[str, Iterable[str], Callable[[str], str]]] = None,
         status_bar_below_preview: bool = DEFAULT_STATUS_BAR_BELOW_PREVIEW,
         status_bar_style: Optional[Iterable[str]] = DEFAULT_STATUS_BAR_STYLE,
-        title: Optional[Union[str, Iterable[str]]] = None
+        title: Optional[Union[str, Iterable[str]]] = None,
+        # 布局相关参数
+        layout: str = LAYOUT_LIST,
+        min_width_for_grid: int = 100,
+        max_columns: int = 3,
+        custom_layout_rules: Optional[Dict[str, Any]] = None
     ):
         def check_for_terminal_environment() -> None:
             if "TERM" not in os.environ or os.environ["TERM"] == "":
@@ -833,6 +842,16 @@ class TerminalMenu:
         self._add_missing_control_characters_for_keys(self._accept_keys)
         self._add_missing_control_characters_for_keys(self._quit_keys)
         self._init_terminal_codes()
+        # 初始化布局参数
+        self._layout = layout
+        self._min_width_for_grid = min_width_for_grid
+        self._max_columns = max_columns
+        self._custom_layout_rules = custom_layout_rules or {}
+        # 当前布局状态
+        self._current_columns = 1
+        self._current_layout = self._layout
+        self._terminal_width = self._num_cols()
+        self._terminal_height = self._num_lines()
 
     @staticmethod
     def _get_shortcut_hints_line(
@@ -1490,7 +1509,7 @@ class TerminalMenu:
         else:
             return code
 
-    def show(self) -> Optional[Union[int, Tuple[int, ...]]]:
+    def show(self, non_blocking: bool = False, refresh_interval: float = 0.1) -> Optional[Union[int, Tuple[int, ...]]]:
         def init_signal_handling() -> None:
             # `SIGWINCH` is send on terminal resizes
             def handle_sigwinch(signum: int, frame: Optional[FrameType]) -> None:
@@ -1509,6 +1528,9 @@ class TerminalMenu:
             letter_keys = frozenset(string.ascii_lowercase) | frozenset(" ")
             for keys in menu_action_to_keys.values():
                 keys -= letter_keys
+
+        # Import select here for non-blocking mode
+        import select
 
         # pylint: disable=unsubscriptable-object
         assert self._codename_to_terminal_code is not None
@@ -1541,7 +1563,19 @@ class TerminalMenu:
             while True:
                 self._paint_menu()
                 current_menu_action_to_keys = copy.deepcopy(menu_action_to_keys)
-                next_key = self._read_next_key(ignore_case=False)
+                
+                # Handle non-blocking mode
+                if non_blocking:
+                    # Check if there's any input available
+                    rlist, _, _ = select.select([self._tty_in], [], [], refresh_interval)
+                    if rlist:
+                        next_key = self._read_next_key(ignore_case=False)
+                    else:
+                        # No input, continue to next iteration to refresh menu
+                        continue
+                else:
+                    # Blocking mode, wait for input
+                    next_key = self._read_next_key(ignore_case=False)
                 if self._search or self._search_key is None:
                     remove_letter_keys(current_menu_action_to_keys)
                 else:
@@ -1647,6 +1681,21 @@ class TerminalMenu:
     @property
     def chosen_menu_indices(self) -> Optional[Tuple[int, ...]]:
         return self._chosen_menu_indices
+
+    def update_menu_entries(self, new_entries: List[str]) -> None:
+        """Update the menu entries and refresh the view."""
+        self._menu_entries = new_entries
+        
+        # Update search
+        self._search._menu_entries = new_entries
+        self._search._update_matches()
+        
+        # Update view
+        self._view._menu_entries = new_entries
+        self._view.update_view()
+        
+        # Repaint menu
+        self._paint_menu()
 
 
 class AttributeDict(dict):  # type: ignore
