@@ -76,6 +76,8 @@ DEFAULT_SHOW_SHORTCUT_HINTS = False
 DEFAULT_SHOW_SHORTCUT_HINTS_IN_STATUS_BAR = True
 DEFAULT_STATUS_BAR_BELOW_PREVIEW = False
 DEFAULT_STATUS_BAR_STYLE = ("fg_yellow", "bg_black")
+DEFAULT_GROUP_TITLE_STYLE = ("fg_green", "bold")
+DEFAULT_GROUP_COLLAPSED = False
 MIN_VISIBLE_MENU_ENTRIES_COUNT = 3
 
 
@@ -297,9 +299,66 @@ class TerminalMenu:
 
         def update_view(self) -> None:
             if self._search and self._search.search_text != "":
-                self._displayed_index_to_menu_index = tuple(i for i, match_obj in self._search.matches)
+                # For search results, we need to expand groups when their members match
+                self._displayed_index_to_menu_index = []
+                matched_indices = set(i for i, match_obj in self._search.matches)
+                
+                # Track which groups need to be expanded because their members matched
+                groups_to_expand = set()
+                for idx in matched_indices:
+                    if hasattr(self, '_member_to_group') and idx in self._member_to_group:
+                        groups_to_expand.add(self._member_to_group[idx])
+                
+                # Generate displayed indices considering group expansion
+                for menu_index in range(len(self._menu_entries)):
+                    # Always include group titles
+                    if hasattr(self, '_is_group_title') and menu_index < len(self._is_group_title) and self._is_group_title[menu_index]:
+                        self._displayed_index_to_menu_index.append(menu_index)
+                    # Include members only if they match or their group is expanded
+                    elif menu_index in matched_indices or (
+                        hasattr(self, '_member_to_group') and menu_index in self._member_to_group and 
+                        self._member_to_group[menu_index] in groups_to_expand
+                    ):
+                        self._displayed_index_to_menu_index.append(menu_index)
+                
+                self._displayed_index_to_menu_index = tuple(self._displayed_index_to_menu_index)
             else:
-                self._displayed_index_to_menu_index = tuple(range(len(self._menu_entries)))
+                # Normal display mode with collapsed groups support
+                self._displayed_index_to_menu_index = []
+                skip_until = -1
+                
+                # 快速检查是否启用了分组功能
+                has_groups = (hasattr(self, '_is_group_title') and 
+                             hasattr(self, '_group_collapsed') and 
+                             hasattr(self, '_group_members'))
+                
+                for menu_index in range(len(self._menu_entries)):
+                    # Check if we're in a skipped range due to collapsed group
+                    if menu_index < skip_until:
+                        continue
+                    
+                    # Handle group titles if grouping is enabled
+                    if has_groups and menu_index < len(self._is_group_title) and self._is_group_title[menu_index]:
+                        self._displayed_index_to_menu_index.append(menu_index)
+                        
+                        # 查找当前分组的索引（通过查找有多少个True出现在当前位置之前）
+                        group_index = sum(1 for i in range(menu_index + 1) if i < len(self._is_group_title) and self._is_group_title[i]) - 1
+                        
+                        # Check if this group is collapsed
+                        if group_index < len(self._group_collapsed) and self._group_collapsed[group_index]:
+                            # Find the start of the next group to skip all members
+                            skip_until = len(self._menu_entries)
+                            # 使用更高效的方式查找下一个分组标题
+                            for next_idx in range(menu_index + 1, len(self._menu_entries)):
+                                if next_idx < len(self._is_group_title) and self._is_group_title[next_idx]:
+                                    skip_until = next_idx
+                                    break
+                    else:
+                        # Always include non-group items or group members if the group is expanded
+                        self._displayed_index_to_menu_index.append(menu_index)
+                
+                self._displayed_index_to_menu_index = tuple(self._displayed_index_to_menu_index)
+            
             self._menu_index_to_displayed_index = {
                 menu_index: displayed_index
                 for displayed_index, menu_index in enumerate(self._displayed_index_to_menu_index)
@@ -630,7 +689,11 @@ class TerminalMenu:
         status_bar: Optional[Union[str, Iterable[str], Callable[[str], str]]] = None,
         status_bar_below_preview: bool = DEFAULT_STATUS_BAR_BELOW_PREVIEW,
         status_bar_style: Optional[Iterable[str]] = DEFAULT_STATUS_BAR_STYLE,
-        title: Optional[Union[str, Iterable[str]]] = None
+        title: Optional[Union[str, Iterable[str]]] = None,
+        group_entries: Optional[Iterable[Tuple[str, Iterable[str]]]] = None,
+        group_title_style: Optional[Iterable[str]] = DEFAULT_GROUP_TITLE_STYLE,
+        default_group_collapsed: bool = DEFAULT_GROUP_COLLAPSED,
+        group_preview_command: Optional[Callable[[str], str]] = None
     ):
         def check_for_terminal_environment() -> None:
             if "TERM" not in os.environ or os.environ["TERM"] == "":
@@ -640,6 +703,63 @@ class TerminalMenu:
                         'F12) or activate "Emulate terminal in output console".'
                     )
                 raise NotImplementedError("simple-term-menu can only be used in a terminal emulator")
+
+        def process_group_entries(
+            group_entries: Iterable[Tuple[str, Iterable[str]]],
+        ) -> Tuple[List[str], List[bool], List[int], Dict[int, int]]:
+            """Process group entries into flat menu entries with group metadata."""
+            flat_entries = []
+            is_group_title = []
+            group_members = []  # Maps group index to first member index
+            member_to_group = {}  # Maps member index to group index
+            
+            # Input validation and safety checks
+            if group_entries is None:
+                return flat_entries, is_group_title, group_members, member_to_group
+            
+            current_group = -1
+            try:
+                # Iterate through each group with error handling
+                for i, group_data in enumerate(group_entries):
+                    try:
+                        # Ensure group_data is properly structured
+                        if not isinstance(group_data, tuple) or len(group_data) < 2:
+                            continue
+                        
+                        group_name, group_items = group_data
+                        # Ensure group_name is string-convertible
+                        group_name = str(group_name) if group_name is not None else f"Group {i + 1}"
+                        
+                        current_group += 1
+                        flat_entries.append(group_name)
+                        is_group_title.append(True)
+                        group_members.append(len(flat_entries))  # Points to first member after title
+                        
+                        # Process group items with proper error handling
+                        try:
+                            # Safely iterate through group_items
+                            for j, item in enumerate(group_items):
+                                # Ensure item is string-convertible
+                                item_str = str(item) if item is not None else f"{group_name} Item {j + 1}"
+                                flat_entries.append(item_str)
+                                is_group_title.append(False)
+                                # Add to member_to_group with proper index
+                                item_index = len(flat_entries) - 1
+                                member_to_group[item_index] = current_group
+                        except (TypeError, ValueError):
+                            # Handle case where group_items is not iterable
+                            flat_entries.append(f"{group_name} - Invalid Items")
+                            is_group_title.append(False)
+                            item_index = len(flat_entries) - 1
+                            member_to_group[item_index] = current_group
+                    except Exception:
+                        # Skip malformed groups but continue processing
+                        continue
+            except Exception:
+                # Handle any unexpected errors in the outer loop
+                pass
+            
+            return flat_entries, is_group_title, group_members, member_to_group
 
         def extract_shortcuts_menu_entries_and_preview_arguments(
             entries: Iterable[str],
@@ -722,12 +842,34 @@ class TerminalMenu:
             return tuple(lines)
 
         check_for_terminal_environment()
-        (
-            self._menu_entries,
-            self._shortcut_keys,
-            self._preview_arguments,
-            self._skip_indices,
-        ) = extract_shortcuts_menu_entries_and_preview_arguments(menu_entries)
+        
+        # Initialize group-related attributes
+        self._is_group_title = []
+        self._group_members = []
+        self._member_to_group = {}
+        self._group_collapsed = []
+        self._group_title_style = tuple(group_title_style) if group_title_style is not None else ()
+        self._group_preview_command = group_preview_command
+        
+        # Process group entries if provided
+        if group_entries is not None:
+            flat_entries, self._is_group_title, self._group_members, self._member_to_group = process_group_entries(group_entries)
+            (
+                self._menu_entries,
+                self._shortcut_keys,
+                self._preview_arguments,
+                self._skip_indices,
+            ) = extract_shortcuts_menu_entries_and_preview_arguments(flat_entries)
+            # Initialize group collapsed state
+            self._group_collapsed = [default_group_collapsed] * len(self._group_members)
+        else:
+            (
+                self._menu_entries,
+                self._shortcut_keys,
+                self._preview_arguments,
+                self._skip_indices,
+            ) = extract_shortcuts_menu_entries_and_preview_arguments(menu_entries)
+        
         self._shortcuts_defined = any(key is not None for key in self._shortcut_keys)
         self._accept_keys = tuple(accept_keys)
         self._clear_menu_on_exit = clear_menu_on_exit
@@ -1090,28 +1232,74 @@ class TerminalMenu:
                     else:
                         self._tty_out.write(3 * " ")
                     self._tty_out.write(" ")
-                if menu_index == self._view.active_menu_index:
+                # Check if this is a group title with proper attribute checks
+                has_groups = hasattr(self, '_is_group_title') and isinstance(self._is_group_title, list)
+                is_group = has_groups and menu_index < len(self._is_group_title) and self._is_group_title[menu_index]
+                
+                # Apply group title style if applicable
+                if is_group:
+                    apply_style(getattr(self, '_group_title_style', []))
+                elif menu_index == self._view.active_menu_index:
                     apply_style(self._menu_highlight_style)
+                
+                # Prepare display text with group status
+                display_text = menu_entry
+                if is_group and hasattr(self, '_group_collapsed') and isinstance(self._group_collapsed, list):
+                    try:
+                        # Find the group index
+                        group_index = self._is_group_title.index(True, menu_index)
+                        if group_index < len(self._group_collapsed):
+                            # Use more efficient group member count using group_members mapping if available
+                            group_item_count = 0
+                            if hasattr(self, '_group_members') and isinstance(self._group_members, dict) and group_index in self._group_members:
+                                # Use precomputed group_members for efficiency
+                                group_item_count = len(self._group_members[group_index])
+                            else:
+                                # Fallback to original counting method
+                                next_group_start = len(self._menu_entries)
+                                # Find the start of the next group with early exit
+                                for next_group_idx in range(group_index + 1, min(len(self._is_group_title), len(self._menu_entries))):
+                                    if self._is_group_title[next_group_idx]:
+                                        next_group_start = next_group_idx
+                                        break
+                                # Count items in this group
+                                for idx in range(menu_index + 1, next_group_start):
+                                    if idx < len(self._is_group_title) and not self._is_group_title[idx]:
+                                        group_item_count += 1
+                            
+                            # Add consistent collapsed indicator with proper spacing
+                            if self._group_collapsed[group_index]:
+                                display_text = f"{menu_entry} [{group_item_count} items]"
+                    except (ValueError, IndexError):
+                        # Handle edge cases gracefully
+                        pass
+                
+                # Apply search highlighting
                 if self._search and self._search.search_text != "":
                     match_obj = self._search.matches[displayed_index][1]
                     self._tty_out.write(
-                        menu_entry[: min(match_obj.start(), num_cols - all_cursors_width - shortcut_string_len)]
+                        display_text[: min(match_obj.start(), num_cols - all_cursors_width - shortcut_string_len)]
                     )
                     apply_style(self._search_highlight_style)
                     self._tty_out.write(
-                        menu_entry[
+                        display_text[
                             match_obj.start() : min(match_obj.end(), num_cols - all_cursors_width - shortcut_string_len)
                         ]
                     )
                     apply_style()
-                    if menu_index == self._view.active_menu_index:
+                    # Re-apply group or highlight style if needed
+                    if is_group:
+                        apply_style(self._group_title_style)
+                    elif menu_index == self._view.active_menu_index:
                         apply_style(self._menu_highlight_style)
                     self._tty_out.write(
-                        menu_entry[match_obj.end() : num_cols - all_cursors_width - shortcut_string_len]
+                        display_text[match_obj.end() : num_cols - all_cursors_width - shortcut_string_len]
                     )
                 else:
-                    self._tty_out.write(menu_entry[: num_cols - all_cursors_width - shortcut_string_len])
-                if menu_index == self._view.active_menu_index:
+                    self._tty_out.write(display_text[: num_cols - all_cursors_width - shortcut_string_len])
+                
+                # Reset styles
+                if is_group or menu_index == self._view.active_menu_index:
                     apply_style()
                 self._tty_out.write((num_cols - wcswidth(menu_entry) - all_cursors_width - shortcut_string_len) * " ")
                 if displayed_index < self._viewport.upper_index:
@@ -1187,6 +1375,39 @@ class TerminalMenu:
                 return 0
 
             def get_preview_string() -> Optional[str]:
+                # 检查是否选中的是分组标题且有group_preview_command
+                if (hasattr(self, '_is_group_title') and 
+                    self._view.active_menu_index is not None and 
+                    self._is_group_title[self._view.active_menu_index] and 
+                    hasattr(self, '_group_preview_command') and 
+                    self._group_preview_command is not None):
+                    # 获取分组标题作为预览参数
+                    group_title = self._menu_entries[self._view.active_menu_index]
+                    if group_title == "":
+                        return None
+                    if isinstance(self._group_preview_command, str):
+                        try:
+                            preview_process = subprocess.Popen(
+                                [cmd_part.format(group_title) for cmd_part in shlex.split(self._group_preview_command)],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                            )
+                            assert preview_process.stdout is not None
+                            preview_string = (
+                                io.TextIOWrapper(preview_process.stdout, encoding=self._user_locale, errors="replace")
+                                .read()
+                                .strip()
+                            )
+                            return preview_string
+                        except subprocess.CalledProcessError as e:
+                            raise PreviewCommandFailedError(
+                                e.stderr.decode(encoding=self._user_locale, errors="replace").strip()
+                            ) from e
+                    # `self._group_preview_command` is a callable
+                    preview_string = self._group_preview_command(group_title) if group_title is not None else ""
+                    return preview_string
+                
+                # 原始的预览逻辑
                 assert self._preview_command is not None
                 if self._view.active_menu_index is None:
                     return None
@@ -1573,14 +1794,30 @@ class TerminalMenu:
                         self._selection.toggle(self._view.active_menu_index)
                 elif next_key in current_menu_action_to_keys["accept"]:
                     if self._view.active_menu_index is not None:
-                        if (
+                        # 检查是否选中的是分组标题
+                        if hasattr(self, '_is_group_title') and self._is_group_title[self._view.active_menu_index]:
+                            # 切换分组折叠状态
+                            group_index = self._member_to_group[self._view.active_menu_index]
+                            self.toggle_group(group_index)
+                            # 不选择分组标题本身
+                        elif (
                             self._multi_select_select_on_accept
                             or self._multi_select is False
                             or (not self._selection and self._multi_select_empty_ok is False)
                         ):
                             self._selection.add(self._view.active_menu_index)
-                    self._chosen_accept_key = next_key
-                    break
+                    else:
+                        # 没有活动索引时也接受选择
+                        self._chosen_accept_key = next_key
+                        break
+                # 处理Ctrl+Shift+E展开所有分组
+                elif next_key == 'ctrl-shift-e':
+                    for group_index in range(len(self._group_collapsed)):
+                        self.toggle_group(group_index, False)  # 强制展开
+                # 处理Ctrl+Shift+C折叠所有分组
+                elif next_key == 'ctrl-shift-c':
+                    for group_index in range(len(self._group_collapsed)):
+                        self.toggle_group(group_index, True)  # 强制折叠
                 elif next_key in current_menu_action_to_keys["quit"]:
                     if not self._search:
                         menu_was_interrupted = True
@@ -1647,6 +1884,76 @@ class TerminalMenu:
     @property
     def chosen_menu_indices(self) -> Optional[Tuple[int, ...]]:
         return self._chosen_menu_indices
+    
+    def toggle_group(self, group_index: int, collapsed: Optional[bool] = None) -> bool:
+        """切换指定分组的展开/折叠状态。
+        
+        Args:
+            group_index: 要切换的分组索引
+            collapsed: 可选，强制设置折叠状态（True为折叠，False为展开）
+        
+        Returns:
+            bool: 操作是否成功执行
+        """
+        # 参数验证
+        if not isinstance(group_index, int):
+            return False
+        
+        # 全面的属性检查
+        if not (hasattr(self, '_group_collapsed') and isinstance(self._group_collapsed, list)):
+            return False
+        
+        # 边界检查
+        if not (0 <= group_index < len(self._group_collapsed)):
+            return False
+        
+        try:
+            # 安全地切换或设置状态
+            if collapsed is None:
+                # 切换当前状态
+                self._group_collapsed[group_index] = not self._group_collapsed[group_index]
+            else:
+                # 强制设置状态并确保类型正确
+                self._group_collapsed[group_index] = bool(collapsed)
+            
+            # 安全地更新视图
+            if hasattr(self, '_view') and hasattr(self._view, 'update_view'):
+                # 根据是否处于搜索模式调用不同的update_view
+                if hasattr(self, '_search') and hasattr(self._search, 'search_text') and self._search.search_text:
+                    try:
+                        self._view.update_view(self._search.search_text)
+                    except TypeError:
+                        # 处理update_view可能不接受参数的情况
+                        self._view.update_view()
+                else:
+                    self._view.update_view()
+            
+            return True
+        except Exception:
+            # 捕获任何可能的异常
+            return False
+    
+    def get_expanded_groups(self) -> List[int]:
+        """获取当前所有处于展开状态的分组索引。
+        
+        Returns:
+            List[int]: 展开状态分组索引的列表，如果没有分组功能则返回空列表
+        """
+        # 全面的属性检查和类型验证
+        if not (hasattr(self, '_group_collapsed') and isinstance(self._group_collapsed, list)):
+            return []
+        
+        # 安全地收集展开的分组索引
+        expanded_groups = []
+        try:
+            for group_index, is_collapsed in enumerate(self._group_collapsed):
+                if not is_collapsed:
+                    expanded_groups.append(group_index)
+        except Exception:
+            # 捕获任何可能的异常，确保总是返回有效的列表
+            pass
+        
+        return expanded_groups
 
 
 class AttributeDict(dict):  # type: ignore
