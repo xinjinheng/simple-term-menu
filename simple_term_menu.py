@@ -630,7 +630,9 @@ class TerminalMenu:
         status_bar: Optional[Union[str, Iterable[str], Callable[[str], str]]] = None,
         status_bar_below_preview: bool = DEFAULT_STATUS_BAR_BELOW_PREVIEW,
         status_bar_style: Optional[Iterable[str]] = DEFAULT_STATUS_BAR_STYLE,
-        title: Optional[Union[str, Iterable[str]]] = None
+        title: Optional[Union[str, Iterable[str]]] = None,
+        log_level: str = "ERROR",
+        log_file: Optional[str] = None
     ):
         def check_for_terminal_environment() -> None:
             if "TERM" not in os.environ or os.environ["TERM"] == "":
@@ -796,7 +798,31 @@ class TerminalMenu:
             True,
         )
         self._show_multi_select_hint = show_multi_select_hint
+        self._log_level = log_level
+        self._log_file = log_file
+        self._setup_logging()
+        self._logger.info("TerminalMenu initialized with %d entries", len(self._menu_entries))
+        self._logger.info("TerminalMenu initialized with %d entries", len(self._menu_entries))
+        self._logger.info("TerminalMenu initialized with %d entries", len(self._menu_entries))
+        self._logger.info("TerminalMenu initialized with %d entries", len(self._menu_entries))
         self._show_multi_select_hint_text = show_multi_select_hint_text
+        self._chosen_accept_key = None  # type: Optional[str]
+
+    def _setup_logging(self) -> None:
+        import logging
+        self._logger = logging.getLogger(__name__)
+        self._logger.setLevel(self._log_level.upper())
+        self._logger.handlers.clear()
+        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+        if self._log_file:
+            file_handler = logging.FileHandler(self._log_file)
+            file_handler.setFormatter(formatter)
+            self._logger.addHandler(file_handler)
+        else:
+            console_handler = logging.StreamHandler()
+            console_handler.setFormatter(formatter)
+            self._logger.addHandler(console_handler)
+
         self._chosen_accept_key = None  # type: Optional[str]
         self._chosen_menu_index = None  # type: Optional[int]
         self._chosen_menu_indices = None  # type: Optional[Tuple[int, ...]]
@@ -982,6 +1008,7 @@ class TerminalMenu:
         self._tty_out.write(self._codename_to_terminal_code["cursor_invisible"])
         if self._clear_screen:
             self._tty_out.write(self._codename_to_terminal_code["clear"])
+        self._logger.info("Menu started with entries: %s", self._menu_entries)
 
     def _reset_term(self) -> None:
         # pylint: disable=unsubscriptable-object
@@ -1205,17 +1232,33 @@ class TerminalMenu:
                             stderr=subprocess.PIPE,
                         )
                         assert preview_process.stdout is not None
-                        preview_string = (
-                            io.TextIOWrapper(preview_process.stdout, encoding=self._user_locale, errors="replace")
-                            .read()
-                            .strip()
-                        )
+                        # 设置超时时间为5秒
+                        stdout, stderr = preview_process.communicate(timeout=5)
+                        # 限制输出大小为10MB
+                        if len(stdout) > 10 * 1024 * 1024:
+                            preview_string = "Preview output is too large (exceeds 10MB limit)."
+                        else:
+                            preview_string = stdout.decode(encoding=self._user_locale, errors="replace").strip()
                     except subprocess.CalledProcessError as e:
                         raise PreviewCommandFailedError(
                             e.stderr.decode(encoding=self._user_locale, errors="replace").strip()
                         ) from e
+                    except subprocess.TimeoutExpired:
+                        raise PreviewCommandFailedError("Preview command timed out after 5 seconds.")
+                    except FileNotFoundError:
+                        raise PreviewCommandFailedError("Preview command not found.")
+                    except PermissionError:
+                        raise PreviewCommandFailedError("Permission denied when executing preview command.")
+                    except Exception as e:
+                        raise PreviewCommandFailedError(f"Preview command failed: {str(e)}") from e
                 else:
-                    preview_string = self._preview_command(preview_argument) if preview_argument is not None else ""
+                    try:
+                        preview_string = self._preview_command(preview_argument) if preview_argument is not None else ""
+                        # 限制输出大小为10MB
+                        if len(preview_string.encode(self._user_locale, errors="replace")) > 10 * 1024 * 1024:
+                            preview_string = "Preview output is too large (exceeds 10MB limit)."
+                    except Exception as e:
+                        raise PreviewCommandFailedError(f"Preview function failed: {str(e)}") from e
                 return preview_string
 
             @static_variables(
@@ -1518,6 +1561,7 @@ class TerminalMenu:
         self._chosen_accept_key = None
         self._chosen_menu_indices = None
         self._chosen_menu_index = None
+        self._logger.info("Menu started with %d entries", len(self._menu_entries))
         assert self._tty_out is not None
         if self._title_lines:
             # `print_menu` expects the cursor on the first menu item -> reserve one line for the title
@@ -1620,8 +1664,14 @@ class TerminalMenu:
             if chosen_menu_indices:
                 if self._multi_select:
                     self._chosen_menu_indices = chosen_menu_indices
+                    selected_entries = tuple(self._menu_entries[index] for index in chosen_menu_indices)
+                    self._logger.info("Menu finished with selected entries: %s", selected_entries)
                 else:
                     self._chosen_menu_index = chosen_menu_indices[0]
+                    selected_entry = self._menu_entries[chosen_menu_indices[0]]
+                    self._logger.info("Menu finished with selected entry: %s", selected_entry)
+        else:
+            self._logger.info("Menu finished without selection")
         return self._chosen_menu_indices if self._multi_select else self._chosen_menu_index
 
     @property
@@ -1911,9 +1961,24 @@ def get_argumentparser() -> argparse.ArgumentParser:
             'Multiple indices are separated by ";".'
         ),
     )
-    parser.add_argument("-t", "--title", action="store", dest="title", help="menu title")
+    parser.add_argument(
+        "-t", "--title", action="store", dest="title", help="menu title"
+    )
     parser.add_argument(
         "-V", "--version", action="store_true", dest="print_version", help="print the version number and exit"
+    )
+    parser.add_argument(
+        "--log-level",
+        action="store",
+        dest="log_level",
+        default="ERROR",
+        help="log level (DEBUG, INFO, WARNING, ERROR, CRITICAL)"
+    )
+    parser.add_argument(
+        "--log-file",
+        action="store",
+        dest="log_file",
+        help="log file path"
     )
     parser.add_argument("entries", action="store", nargs="*", help="the menu entries to show")
     group = parser.add_mutually_exclusive_group()
@@ -2042,6 +2107,8 @@ def main() -> None:
             status_bar_below_preview=args.status_bar_below_preview,
             status_bar_style=args.status_bar_style,
             title=args.title,
+            log_level=args.log_level,
+            log_file=args.log_file,
         )
     except (InvalidParameterCombinationError, InvalidStyleError, UnknownMenuEntryError) as e:
         print(str(e), file=sys.stderr)
