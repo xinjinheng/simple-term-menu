@@ -5,6 +5,7 @@ import copy
 import ctypes
 import io
 import locale
+import logging
 import os
 import platform
 import re
@@ -32,6 +33,17 @@ from typing import (
     Union,
     cast,
 )
+
+# 配置日志记录
+logging.basicConfig(
+    level=logging.WARNING,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('simple_term_menu.log'),
+        logging.StreamHandler(sys.stderr)
+    ]
+)
+logger = logging.getLogger(__name__)
 
 try:
     import termios
@@ -653,20 +665,49 @@ class TerminalMenu:
             skip_indices = []  # type: List[int]
 
             for idx, entry in enumerate(entries):
-                if entry is None or (entry == "" and skip_empty_entries):
+                # 处理 None 值和空字符串
+                if entry is None:
+                    entry = ""
+                
+                # 处理空字符串作为分隔符的情况
+                if entry.strip() == "":
                     shortcut_keys.append(None)
                     menu_entries.append("")
                     preview_arguments.append(None)
                     skip_indices.append(idx)
                 else:
-                    unit_separated_entry = escaped_separator_pattern.sub("|", separator_pattern.sub("\\1\x1F", entry))
-                    match_obj = menu_entry_pattern.match(unit_separated_entry)
-                    # this is none in case the entry was an emtpy string which
-                    # will be interpreted as a separator
-                    assert match_obj is not None
-                    shortcut_key = match_obj.group(1)
-                    display_text = match_obj.group(2)
-                    preview_argument = match_obj.group(3)
+                    try:
+                        # 处理转义的分隔符
+                        unit_separated_entry = escaped_separator_pattern.sub("|", separator_pattern.sub("\\1\x1F", entry))
+                        
+                        # 匹配菜单条目模式
+                        match_obj = menu_entry_pattern.match(unit_separated_entry)
+                        
+                        if match_obj:
+                            shortcut_key = match_obj.group(1)
+                            display_text = match_obj.group(2)
+                            preview_argument = match_obj.group(3)
+                        else:
+                            # 如果匹配失败，使用原始条目作为显示文本
+                            shortcut_key = None
+                            display_text = entry
+                            preview_argument = None
+                        
+                        # 清理和验证提取的数据
+                        if shortcut_key is not None:
+                            shortcut_key = shortcut_key.strip()
+                            if len(shortcut_key) != 1:
+                                shortcut_key = None
+                        
+                        display_text = display_text.strip() if display_text is not None else ""
+                        preview_argument = preview_argument.strip() if preview_argument is not None else None
+                        
+                    except re.error:
+                        # 处理正则表达式错误
+                        shortcut_key = None
+                        display_text = entry
+                        preview_argument = None
+                    
                     shortcut_keys.append(shortcut_key)
                     menu_entries.append(display_text)
                     preview_arguments.append(preview_argument)
@@ -722,12 +763,18 @@ class TerminalMenu:
             return tuple(lines)
 
         check_for_terminal_environment()
-        (
-            self._menu_entries,
+        (            self._menu_entries,
             self._shortcut_keys,
             self._preview_arguments,
             self._skip_indices,
         ) = extract_shortcuts_menu_entries_and_preview_arguments(menu_entries)
+        
+        # 处理空菜单的情况
+        if not self._menu_entries or all(entry == "" for entry in self._menu_entries):
+            self._menu_entries = ["No menu entries available"]
+            self._shortcut_keys = [None]
+            self._preview_arguments = [None]
+            self._skip_indices = []
         self._shortcuts_defined = any(key is not None for key in self._shortcut_keys)
         self._accept_keys = tuple(accept_keys)
         self._clear_menu_on_exit = clear_menu_on_exit
@@ -932,11 +979,33 @@ class TerminalMenu:
 
     @classmethod
     def _num_lines(self) -> int:
-        return int(self._query_terminfo_database("lines"))
+        try:
+            num_lines = int(self._query_terminfo_database("lines"))
+        except (ValueError, subprocess.CalledProcessError):
+            # 当无法获取终端行数时，使用默认值 24
+            num_lines = 24
+        
+        # 确保终端行数不会小于最小要求
+        min_num_lines = MIN_VISIBLE_MENU_ENTRIES_COUNT + 2  # 菜单条目 + 标题 + 状态栏
+        if num_lines < min_num_lines:
+            num_lines = min_num_lines
+        
+        return num_lines
 
     @classmethod
     def _num_cols(self) -> int:
-        return int(self._query_terminfo_database("cols"))
+        try:
+            num_cols = int(self._query_terminfo_database("cols"))
+        except (ValueError, subprocess.CalledProcessError):
+            # 当无法获取终端列数时，使用默认值 80
+            num_cols = 80
+        
+        # 确保终端列数不会小于最小要求
+        min_num_cols = 20  # 最小终端宽度
+        if num_cols < min_num_cols:
+            num_cols = min_num_cols
+        
+        return num_cols
 
     def _check_for_valid_styles(self) -> None:
         invalid_styles = []
@@ -962,42 +1031,107 @@ class TerminalMenu:
     def _init_term(self) -> None:
         # pylint: disable=unsubscriptable-object
         assert self._codename_to_terminal_code is not None
-        self._tty_in = open("/dev/tty", "r", encoding=self._user_locale)
-        self._tty_out = open("/dev/tty", "w", encoding=self._user_locale, errors="replace")
-        self._old_term = termios.tcgetattr(self._tty_in.fileno())
-        self._new_term = termios.tcgetattr(self._tty_in.fileno())
-        # set the terminal to: no line-buffering, no echo and no <CR> to <NL> translation (so <enter> sends <CR> instead
-        # of <NL, this is necessary to distinguish between <enter> and <Ctrl-j> since <Ctrl-j> generates <NL>)
-        self._new_term[3] = cast(int, self._new_term[3]) & ~termios.ICANON & ~termios.ECHO & ~termios.ICRNL
-        self._new_term[0] = cast(int, self._new_term[0]) & ~termios.ICRNL
-        # Set the timings for an unbuffered read: Return immediately after at least one character has arrived and don't
-        # wait for further characters
-        cast(List[bytes], self._new_term[6])[termios.VMIN] = b"\x01"
-        cast(List[bytes], self._new_term[6])[termios.VTIME] = b"\x00"
-        termios.tcsetattr(
-            self._tty_in.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._new_term)
-        )
-        # Enter terminal application mode to get expected escape codes for arrow keys
-        self._tty_out.write(self._codename_to_terminal_code["enter_application_mode"])
-        self._tty_out.write(self._codename_to_terminal_code["cursor_invisible"])
-        if self._clear_screen:
-            self._tty_out.write(self._codename_to_terminal_code["clear"])
+        import os
+        import sys
+        
+        try:
+            # Try to open /dev/tty for Unix-like systems
+            self._tty_in = open("/dev/tty", "r", encoding=self._user_locale)
+            self._tty_out = open("/dev/tty", "w", encoding=self._user_locale, errors="replace")
+            logger.debug("Successfully opened /dev/tty for terminal input/output")
+        except OSError as e:
+            # If /dev/tty is not available (e.g., Windows), use stdin/stdout
+            logger.debug("Failed to open /dev/tty: %s", e)
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                self._tty_in = sys.stdin
+                self._tty_out = sys.stdout
+                logger.debug("Using stdin/stdout for terminal input/output")
+            else:
+                # If stdin/stdout are not tty either, raise an error
+                error_msg = "No TTY available for terminal input/output"
+                logger.error(error_msg)
+                raise EnvironmentError(error_msg)
+        
+        try:
+            # Save old terminal settings if termios is available
+            import termios
+            self._old_term = termios.tcgetattr(self._tty_in.fileno())
+            self._new_term = termios.tcgetattr(self._tty_in.fileno())
+            
+            # Set the terminal to: no line-buffering, no echo and no <CR> to <NL> translation
+            # (so <enter> sends <CR> instead of <NL>, this is necessary to distinguish between
+            # <enter> and <Ctrl-j> since <Ctrl-j> generates <NL>)
+            self._new_term[3] = cast(int, self._new_term[3]) & ~termios.ICANON & ~termios.ECHO & ~termios.ICRNL
+            self._new_term[0] = cast(int, self._new_term[0]) & ~termios.ICRNL
+            
+            # Set the timings for an unbuffered read: Return immediately after at least one character has arrived
+            cast(List[bytes], self._new_term[6])[termios.VMIN] = b"\x01"
+            cast(List[bytes], self._new_term[6])[termios.VTIME] = b"\x00"
+            
+            termios.tcsetattr(
+                self._tty_in.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._new_term)
+            )
+            logger.debug("Successfully set terminal settings using termios")
+        except ImportError:
+            # If termios is not available (e.g., Windows), skip terminal settings
+            logger.debug("termios module not available, skipping terminal settings")
+        except termios.error as e:
+            # If termios is available but setting terminal attributes fails, log the error
+            logger.warning("Failed to set terminal settings: %s", e)
+            self._old_term = None
+            self._new_term = None
+        
+        try:
+            # Enter terminal application mode to get expected escape codes for arrow keys
+            self._tty_out.write(self._codename_to_terminal_code["enter_application_mode"])
+            self._tty_out.write(self._codename_to_terminal_code["cursor_invisible"])
+            if self._clear_screen:
+                self._tty_out.write(self._codename_to_terminal_code["clear"])
+        except (OSError, IOError):
+            # Handle any IO errors when writing to terminal
+            pass
 
     def _reset_term(self) -> None:
         # pylint: disable=unsubscriptable-object
         assert self._codename_to_terminal_code is not None
-        assert self._tty_in is not None
-        assert self._tty_out is not None
-        assert self._old_term is not None
-        termios.tcsetattr(
-            self._tty_out.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._old_term)
-        )
-        self._tty_out.write(self._codename_to_terminal_code["cursor_visible"])
-        self._tty_out.write(self._codename_to_terminal_code["exit_application_mode"])
-        if self._clear_screen:
-            self._tty_out.write(self._codename_to_terminal_code["clear"])
-        self._tty_in.close()
-        self._tty_out.close()
+        
+        import sys
+        if hasattr(self, '_tty_in') and hasattr(self, '_tty_out'):
+            try:
+                # Restore old terminal settings if termios is available and old_term is not None
+                if hasattr(self, '_old_term') and self._old_term is not None:
+                    import termios
+                    termios.tcsetattr(
+                        self._tty_out.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._old_term)
+                    )
+                    logger.debug("Successfully restored terminal settings using termios")
+            except ImportError:
+                # Handle ImportError when termios is not available
+                logger.debug("termios module not available, skipping terminal settings restoration")
+            except termios.error as e:
+                # Handle any errors when restoring terminal settings
+                logger.warning("Failed to restore terminal settings: %s", e)
+            
+            try:
+                # Make cursor visible and exit application mode
+                self._tty_out.write(self._codename_to_terminal_code["cursor_visible"])
+                self._tty_out.write(self._codename_to_terminal_code["exit_application_mode"])
+                if self._clear_screen:
+                    self._tty_out.write(self._codename_to_terminal_code["clear"])
+                logger.debug("Successfully reset terminal visibility and mode")
+            except (OSError, IOError) as e:
+                # Handle any IO errors when writing to terminal
+                logger.warning("Failed to reset terminal visibility and mode: %s", e)
+            
+            try:
+                # Close the terminal files only if they were opened by us (not stdin/stdout)
+                if self._tty_in is not sys.stdin:
+                    self._tty_in.close()
+                if self._tty_out is not sys.stdout:
+                    self._tty_out.close()
+            except (OSError, IOError):
+                # Handle any errors when closing terminal files
+                pass
 
     def _paint_menu(self) -> None:
         def get_status_bar_lines() -> Tuple[str, ...]:
@@ -1190,32 +1324,111 @@ class TerminalMenu:
                 assert self._preview_command is not None
                 if self._view.active_menu_index is None:
                     return None
-                preview_argument = (
-                    self._preview_arguments[self._view.active_menu_index]
-                    if self._preview_arguments[self._view.active_menu_index] is not None
-                    else self._menu_entries[self._view.active_menu_index]
-                )
-                if preview_argument == "":
+                
+                # 安全获取预览参数
+                try:
+                    if self._preview_arguments and self._view.active_menu_index < len(self._preview_arguments):
+                        preview_argument = self._preview_arguments[self._view.active_menu_index]
+                    else:
+                        preview_argument = self._menu_entries[self._view.active_menu_index]
+                    
+                    # 处理可能的 None 值
+                    preview_argument = str(preview_argument) if preview_argument is not None else ""
+                    
+                    if preview_argument == "":
+                        return None
+                except IndexError:
+                    # 当索引超出范围时，返回空
                     return None
+                except Exception:
+                    # 处理其他可能的异常
+                    return None
+                
                 if isinstance(self._preview_command, str):
+                    preview_process = None
                     try:
+                        # 安全解析命令
+                        try:
+                            cmd_parts = shlex.split(self._preview_command)
+                        except ValueError:
+                            raise PreviewCommandFailedError("Invalid preview command format") from None
+                        
+                        # 格式化命令参数
+                        formatted_cmd_parts = []
+                        for cmd_part in cmd_parts:
+                            try:
+                                formatted_cmd_part = cmd_part.format(preview_argument)
+                            except KeyError:
+                                raise PreviewCommandFailedError("Invalid format placeholder in preview command") from None
+                            formatted_cmd_parts.append(formatted_cmd_part)
+                        
+                        # 创建子进程
                         preview_process = subprocess.Popen(
-                            [cmd_part.format(preview_argument) for cmd_part in shlex.split(self._preview_command)],
+                            formatted_cmd_parts,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
+                            # 设置环境变量为空，避免继承父进程的环境变量
+                            env={}
                         )
                         assert preview_process.stdout is not None
-                        preview_string = (
-                            io.TextIOWrapper(preview_process.stdout, encoding=self._user_locale, errors="replace")
-                            .read()
-                            .strip()
-                        )
+                        assert preview_process.stderr is not None
+                        
+                        # 设置超时时间为5秒
+                        try:
+                            stdout_data, stderr_data = preview_process.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            # 确保子进程被杀死
+                            preview_process.kill()
+                            # 等待子进程结束，避免僵尸进程
+                            preview_process.wait()
+                            raise PreviewCommandFailedError("Preview command timed out after 5 seconds") from None
+                        
+                        # 检查返回码
+                        if preview_process.returncode != 0:
+                            stderr_text = stderr_data.decode(encoding=self._user_locale, errors="replace").strip()
+                            raise PreviewCommandFailedError(f"Preview command failed with exit code {preview_process.returncode}:
+{stderr_text}") from None
+                        
+                        # 限制输出大小为10MB
+                        max_output_bytes = 10 * 1024 * 1024
+                        if len(stdout_data) > max_output_bytes:
+                            stdout_data = stdout_data[:max_output_bytes]
+                            preview_string = io.TextIOWrapper(io.BytesIO(stdout_data), encoding=self._user_locale, errors="replace").read() + "\n\n... Output truncated (exceeded 10MB limit)"
+                        else:
+                            preview_string = io.TextIOWrapper(io.BytesIO(stdout_data), encoding=self._user_locale, errors="replace").read().strip()
+                        
                     except subprocess.CalledProcessError as e:
-                        raise PreviewCommandFailedError(
-                            e.stderr.decode(encoding=self._user_locale, errors="replace").strip()
-                        ) from e
+                        stderr_text = e.stderr.decode(encoding=self._user_locale, errors="replace").strip()
+                        raise PreviewCommandFailedError(f"Preview command failed with error message:
+{stderr_text}") from e
+                    except FileNotFoundError:
+                        raise PreviewCommandFailedError("Preview command not found") from None
+                    except PermissionError:
+                        raise PreviewCommandFailedError("Permission denied to run preview command") from None
+                    except OSError as e:
+                        raise PreviewCommandFailedError(f"Preview command failed with system error:
+{str(e)}") from e
+                    finally:
+                        # 确保子进程资源被清理
+                        if preview_process is not None:
+                            # 关闭文件描述符
+                            if preview_process.stdout is not None:
+                                preview_process.stdout.close()
+                            if preview_process.stderr is not None:
+                                preview_process.stderr.close()
+                            # 等待子进程结束，避免僵尸进程
+                            preview_process.wait()
                 else:
-                    preview_string = self._preview_command(preview_argument) if preview_argument is not None else ""
+                    try:
+                        preview_string = self._preview_command(preview_argument) if preview_argument is not None else ""
+                        
+                        # 确保预览函数返回的是字符串类型
+                        if not isinstance(preview_string, str):
+                            preview_string = str(preview_string)
+                    except Exception as e:
+                        raise PreviewCommandFailedError(f"Preview function failed with error message:
+{str(e)}") from e
+                
                 return preview_string
 
             @static_variables(
@@ -1480,17 +1693,41 @@ class TerminalMenu:
         if self._paint_before_next_read:
             self._paint_menu()
             self._paint_before_next_read = False
-        # blocks until any amount of bytes is available
-        code = os.read(self._tty_in.fileno(), 80).decode("utf-8", errors="ignore")
+        
+        code = ""
+        try:
+            # blocks until any amount of bytes is available
+            code = os.read(self._tty_in.fileno(), 80).decode("utf-8", errors="ignore")
+        except (OSError, IOError, AttributeError):
+            # 处理文件描述符错误或属性错误
+            try:
+                # 尝试使用 input() 函数读取输入
+                code = input()
+                if code:
+                    code = code[0]
+                else:
+                    code = "enter"
+            except (EOFError, KeyboardInterrupt):
+                # 处理 EOF 错误或键盘中断
+                code = "quit"
+        
         self._reading_next_key = False
+        
+        # 处理读取到的代码
         if code in self._terminal_code_to_codename:
             return self._terminal_code_to_codename[code]
+        elif code == "":
+            # 处理空输入
+            return "enter"
         elif ignore_case:
             return code.lower()
         else:
             return code
 
     def show(self) -> Optional[Union[int, Tuple[int, ...]]]:
+        # 如果菜单只有"No menu entries available"这一项，直接返回None
+        if len(self._menu_entries) == 1 and self._menu_entries[0] == "No menu entries available":
+            return None
         def init_signal_handling() -> None:
             # `SIGWINCH` is send on terminal resizes
             def handle_sigwinch(signum: int, frame: Optional[FrameType]) -> None:
@@ -1500,10 +1737,19 @@ class TerminalMenu:
                 else:
                     self._paint_before_next_read = True
 
+            # 处理终端中断信号
+            def handle_sigint(signum: int, frame: Optional[FrameType]) -> None:
+                # pylint: disable=unused-argument
+                raise KeyboardInterrupt()
+
             signal.signal(signal.SIGWINCH, handle_sigwinch)
+            signal.signal(signal.SIGINT, handle_sigint)
+            signal.signal(signal.SIGTERM, handle_sigint)
 
         def reset_signal_handling() -> None:
             signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
         def remove_letter_keys(menu_action_to_keys: Dict[str, Set[Optional[str]]]) -> None:
             letter_keys = frozenset(string.ascii_lowercase) | frozenset(" ")
@@ -1607,8 +1853,8 @@ class TerminalMenu:
                         # Only append `next_key` if it is a printable character and the first character is not the
                         # `search_start` key
                         self._search.search_text += next_key
-        except KeyboardInterrupt as e:
-            if self._raise_error_on_interrupt:
+        except (KeyboardInterrupt, BrokenPipeError, IOError) as e:
+            if self._raise_error_on_interrupt and isinstance(e, KeyboardInterrupt):
                 raise e
             menu_was_interrupted = True
         finally:
