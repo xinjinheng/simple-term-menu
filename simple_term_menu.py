@@ -5,6 +5,7 @@ import copy
 import ctypes
 import io
 import locale
+import logging
 import os
 import platform
 import re
@@ -13,6 +14,7 @@ import signal
 import string
 import subprocess
 import sys
+import time
 from locale import getlocale
 from types import FrameType
 from typing import (
@@ -32,6 +34,17 @@ from typing import (
     Union,
     cast,
 )
+
+# Configure logging
+logging.basicConfig(
+    level=logging.WARNING,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('simple_term_menu.log'),
+        logging.StreamHandler(sys.stderr)
+    ]
+)
+logger = logging.getLogger(__name__)
 
 try:
     import termios
@@ -64,6 +77,8 @@ DEFAULT_MULTI_SELECT_SELECT_ON_ACCEPT = True
 DEFAULT_PREVIEW_BORDER = True
 DEFAULT_PREVIEW_SIZE = 0.25
 DEFAULT_PREVIEW_TITLE = "preview"
+DEFAULT_PREVIEW_MAX_OUTPUT_SIZE = 10 * 1024 * 1024  # 10MB
+DEFAULT_PREVIEW_TIMEOUT = 5  # 5 seconds
 DEFAULT_QUIT_KEYS = ("escape", "q", "ctrl-g")
 DEFAULT_SEARCH_CASE_SENSITIVE = False
 DEFAULT_SEARCH_HIGHLIGHT_STYLE = ("fg_black", "bg_yellow", "bold")
@@ -77,6 +92,8 @@ DEFAULT_SHOW_SHORTCUT_HINTS_IN_STATUS_BAR = True
 DEFAULT_STATUS_BAR_BELOW_PREVIEW = False
 DEFAULT_STATUS_BAR_STYLE = ("fg_yellow", "bg_black")
 MIN_VISIBLE_MENU_ENTRIES_COUNT = 3
+MIN_TERMINAL_LINES = 10
+MIN_TERMINAL_COLS = 30
 
 
 class InvalidParameterCombinationError(Exception):
@@ -613,6 +630,8 @@ class TerminalMenu:
         preview_command: Optional[Union[str, Callable[[str], str]]] = None,
         preview_size: float = DEFAULT_PREVIEW_SIZE,
         preview_title: str = DEFAULT_PREVIEW_TITLE,
+        preview_max_output_size: int = DEFAULT_PREVIEW_MAX_OUTPUT_SIZE,
+        preview_timeout: int = DEFAULT_PREVIEW_TIMEOUT,
         quit_keys: Iterable[str] = DEFAULT_QUIT_KEYS,
         raise_error_on_interrupt: bool = False,
         search_case_sensitive: bool = DEFAULT_SEARCH_CASE_SENSITIVE,
@@ -630,8 +649,20 @@ class TerminalMenu:
         status_bar: Optional[Union[str, Iterable[str], Callable[[str], str]]] = None,
         status_bar_below_preview: bool = DEFAULT_STATUS_BAR_BELOW_PREVIEW,
         status_bar_style: Optional[Iterable[str]] = DEFAULT_STATUS_BAR_STYLE,
-        title: Optional[Union[str, Iterable[str]]] = None
+        title: Optional[Union[str, Iterable[str]]] = None,
+        log_level: int = logging.WARNING,
+        log_file: str = 'simple_term_menu.log'
     ):
+        # Update logging configuration
+        global logger
+        for handler in logger.handlers:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                logger.removeHandler(handler)
+        file_handler = logging.FileHandler(log_file)
+        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        logger.addHandler(file_handler)
+        logger.setLevel(log_level)
         def check_for_terminal_environment() -> None:
             if "TERM" not in os.environ or os.environ["TERM"] == "":
                 if "PYCHARM_HOSTED" in os.environ:
@@ -759,6 +790,8 @@ class TerminalMenu:
         self._preview_command = preview_command
         self._preview_size = preview_size
         self._preview_title = preview_title
+        self._preview_max_output_size = preview_max_output_size
+        self._preview_timeout = preview_timeout
         self._quit_keys = tuple(quit_keys)
         self._raise_error_on_interrupt = raise_error_on_interrupt
         self._search_case_sensitive = search_case_sensitive
@@ -798,6 +831,9 @@ class TerminalMenu:
         self._show_multi_select_hint = show_multi_select_hint
         self._show_multi_select_hint_text = show_multi_select_hint_text
         self._chosen_accept_key = None  # type: Optional[str]
+        
+        # Validate menu entries
+        self._validate_menu_entries()
         self._chosen_menu_index = None  # type: Optional[int]
         self._chosen_menu_indices = None  # type: Optional[Tuple[int, ...]]
         self._paint_before_next_read = False
@@ -962,42 +998,61 @@ class TerminalMenu:
     def _init_term(self) -> None:
         # pylint: disable=unsubscriptable-object
         assert self._codename_to_terminal_code is not None
-        self._tty_in = open("/dev/tty", "r", encoding=self._user_locale)
-        self._tty_out = open("/dev/tty", "w", encoding=self._user_locale, errors="replace")
-        self._old_term = termios.tcgetattr(self._tty_in.fileno())
-        self._new_term = termios.tcgetattr(self._tty_in.fileno())
-        # set the terminal to: no line-buffering, no echo and no <CR> to <NL> translation (so <enter> sends <CR> instead
-        # of <NL, this is necessary to distinguish between <enter> and <Ctrl-j> since <Ctrl-j> generates <NL>)
-        self._new_term[3] = cast(int, self._new_term[3]) & ~termios.ICANON & ~termios.ECHO & ~termios.ICRNL
-        self._new_term[0] = cast(int, self._new_term[0]) & ~termios.ICRNL
-        # Set the timings for an unbuffered read: Return immediately after at least one character has arrived and don't
-        # wait for further characters
-        cast(List[bytes], self._new_term[6])[termios.VMIN] = b"\x01"
-        cast(List[bytes], self._new_term[6])[termios.VTIME] = b"\x00"
-        termios.tcsetattr(
-            self._tty_in.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._new_term)
-        )
-        # Enter terminal application mode to get expected escape codes for arrow keys
-        self._tty_out.write(self._codename_to_terminal_code["enter_application_mode"])
-        self._tty_out.write(self._codename_to_terminal_code["cursor_invisible"])
-        if self._clear_screen:
-            self._tty_out.write(self._codename_to_terminal_code["clear"])
+        try:
+            self._tty_in = open("/dev/tty", "r", encoding=self._user_locale)
+            self._tty_out = open("/dev/tty", "w", encoding=self._user_locale, errors="replace")
+            self._old_term = termios.tcgetattr(self._tty_in.fileno())
+            self._new_term = termios.tcgetattr(self._tty_in.fileno())
+            # set the terminal to: no line-buffering, no echo and no <CR> to <NL> translation (so <enter> sends <CR> instead
+            # of <NL, this is necessary to distinguish between <enter> and <Ctrl-j> since <Ctrl-j> generates <NL>)
+            self._new_term[3] = cast(int, self._new_term[3]) & ~termios.ICANON & ~termios.ECHO & ~termios.ICRNL
+            self._new_term[0] = cast(int, self._new_term[0]) & ~termios.ICRNL
+            # Set the timings for an unbuffered read: Return immediately after at least one character has arrived and don't
+            # wait for further characters
+            cast(List[bytes], self._new_term[6])[termios.VMIN] = b"\x01"
+            cast(List[bytes], self._new_term[6])[termios.VTIME] = b"\x00"
+            termios.tcsetattr(
+                self._tty_in.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._new_term)
+            )
+            # Enter terminal application mode to get expected escape codes for arrow keys
+            self._tty_out.write(self._codename_to_terminal_code["enter_application_mode"])
+            self._tty_out.write(self._codename_to_terminal_code["cursor_invisible"])
+            if self._clear_screen:
+                self._tty_out.write(self._codename_to_terminal_code["clear"])
+        except Exception as e:
+            logger.error(f"Failed to initialize terminal: {str(e)}", exc_info=True)
+            raise
 
     def _reset_term(self) -> None:
         # pylint: disable=unsubscriptable-object
-        assert self._codename_to_terminal_code is not None
-        assert self._tty_in is not None
-        assert self._tty_out is not None
-        assert self._old_term is not None
-        termios.tcsetattr(
-            self._tty_out.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._old_term)
-        )
-        self._tty_out.write(self._codename_to_terminal_code["cursor_visible"])
-        self._tty_out.write(self._codename_to_terminal_code["exit_application_mode"])
-        if self._clear_screen:
-            self._tty_out.write(self._codename_to_terminal_code["clear"])
-        self._tty_in.close()
-        self._tty_out.close()
+        try:
+            if self._codename_to_terminal_code is not None and self._tty_out is not None:
+                self._tty_out.write(self._codename_to_terminal_code["cursor_visible"])
+                self._tty_out.write(self._codename_to_terminal_code["exit_application_mode"])
+                if self._clear_screen:
+                    self._tty_out.write(self._codename_to_terminal_code["clear"])
+        except Exception as e:
+            logger.warning(f"Failed to reset terminal attributes: {str(e)}")
+        
+        try:
+            if self._old_term is not None and self._tty_out is not None:
+                termios.tcsetattr(
+                    self._tty_out.fileno(), termios.TCSAFLUSH, cast(List[Union[int, List[Union[bytes, int]]]], self._old_term)
+                )
+        except Exception as e:
+            logger.warning(f"Failed to restore terminal settings: {str(e)}")
+        
+        try:
+            if self._tty_in is not None:
+                self._tty_in.close()
+        except Exception as e:
+            logger.warning(f"Failed to close tty input: {str(e)}")
+        
+        try:
+            if self._tty_out is not None:
+                self._tty_out.close()
+        except Exception as e:
+            logger.warning(f"Failed to close tty output: {str(e)}")
 
     def _paint_menu(self) -> None:
         def get_status_bar_lines() -> Tuple[str, ...]:
@@ -1199,24 +1254,61 @@ class TerminalMenu:
                     return None
                 if isinstance(self._preview_command, str):
                     try:
-                        preview_process = subprocess.Popen(
+                        # Use subprocess.run with timeout and output limiting
+                        result = subprocess.run(
                             [cmd_part.format(preview_argument) for cmd_part in shlex.split(self._preview_command)],
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
+                            timeout=self._preview_timeout,
+                            text=True,
+                            encoding=self._user_locale,
+                            errors="replace"
                         )
-                        assert preview_process.stdout is not None
-                        preview_string = (
-                            io.TextIOWrapper(preview_process.stdout, encoding=self._user_locale, errors="replace")
-                            .read()
-                            .strip()
-                        )
+                        if result.returncode != 0:
+                            raise PreviewCommandFailedError(
+                                result.stderr.strip()
+                            )
+                        # Limit output size
+                        if len(result.stdout) > self._preview_max_output_size:
+                            return result.stdout[:self._preview_max_output_size] + "\n\n[Output truncated due to size]"
+                        return result.stdout.strip()
                     except subprocess.CalledProcessError as e:
+                        logger.error(f"Preview command failed with error: {e.stderr.strip()}")
                         raise PreviewCommandFailedError(
-                            e.stderr.decode(encoding=self._user_locale, errors="replace").strip()
+                            e.stderr.strip()
+                        ) from e
+                    except subprocess.TimeoutExpired:
+                        logger.error(f"Preview command timed out after {self._preview_timeout} seconds")
+                        raise PreviewCommandFailedError(
+                            f"Command timed out after {self._preview_timeout} seconds"
+                        )
+                    except FileNotFoundError:
+                        logger.error(f"Preview command not found: {self._preview_command}")
+                        raise PreviewCommandFailedError(
+                            f"Command not found: {self._preview_command}"
+                        )
+                    except PermissionError:
+                        logger.error(f"Permission denied for preview command: {self._preview_command}")
+                        raise PreviewCommandFailedError(
+                            f"Permission denied for command: {self._preview_command}"
+                        )
+                    except Exception as e:
+                        logger.error(f"Unexpected error in preview command: {str(e)}")
+                        raise PreviewCommandFailedError(
+                            f"Unexpected error: {str(e)}"
                         ) from e
                 else:
-                    preview_string = self._preview_command(preview_argument) if preview_argument is not None else ""
-                return preview_string
+                    try:
+                        preview_string = self._preview_command(preview_argument) if preview_argument is not None else ""
+                        # Limit output size
+                        if len(preview_string) > self._preview_max_output_size:
+                            return preview_string[:self._preview_max_output_size] + "\n\n[Output truncated due to size]"
+                        return preview_string
+                    except Exception as e:
+                        logger.error(f"Error in preview callback: {str(e)}")
+                        raise PreviewCommandFailedError(
+                            f"Preview callback error: {str(e)}"
+                        ) from e
 
             @static_variables(
                 # Regex taken from https://stackoverflow.com/a/14693789/5958465
@@ -1278,7 +1370,11 @@ class TerminalMenu:
                 if preview_string is not None:
                     preview_string = strip_ansi_codes_except_styling(preview_string)
             except PreviewCommandFailedError as e:
-                preview_string = "The preview command failed with error message:\n\n" + str(e)
+                preview_string = f"Preview Error:\n\n{str(e)}"
+                logger.warning(f"Preview error: {str(e)}")
+            except Exception as e:
+                preview_string = f"Unexpected Preview Error:\n\n{str(e)}"
+                logger.error(f"Unexpected preview error: {str(e)}", exc_info=True)
             self._tty_out.write(current_menu_height * self._codename_to_terminal_code["cursor_down"])
             if preview_string is not None:
                 self._tty_out.write(self._codename_to_terminal_code["cursor_down"] + "\r")
@@ -1477,18 +1573,76 @@ class TerminalMenu:
         assert self._tty_in is not None
         # Needed for asynchronous handling of terminal resize events
         self._reading_next_key = True
-        if self._paint_before_next_read:
-            self._paint_menu()
-            self._paint_before_next_read = False
-        # blocks until any amount of bytes is available
-        code = os.read(self._tty_in.fileno(), 80).decode("utf-8", errors="ignore")
-        self._reading_next_key = False
-        if code in self._terminal_code_to_codename:
-            return self._terminal_code_to_codename[code]
-        elif ignore_case:
-            return code.lower()
-        else:
-            return code
+        try:
+            if self._paint_before_next_read:
+                self._paint_menu()
+                self._paint_before_next_read = False
+            # blocks until any amount of bytes is available
+            code = os.read(self._tty_in.fileno(), 80).decode("utf-8", errors="ignore")
+            self._reading_next_key = False
+            if code in self._terminal_code_to_codename:
+                return self._terminal_code_to_codename[code]
+            elif ignore_case:
+                return code.lower()
+            else:
+                return code
+        except Exception as e:
+            self._reading_next_key = False
+            logger.error(f"Error reading key: {str(e)}", exc_info=True)
+            # Return a safe default to avoid crashing
+            return ""
+    def _validate_menu_entries(self) -> None:
+        """Validate and clean menu entries"""
+        cleaned_entries = []
+        for entry in self._menu_entries:
+            if entry is None:
+                cleaned_entries.append("")
+                continue
+            
+            # Remove control characters except newlines and tabs
+            cleaned_entry = ''.join(c for c in entry if c.isprintable() or c in '\n\t')
+            
+            # Replace non-ASCII characters with safe equivalents if needed
+            try:
+                cleaned_entry = cleaned_entry.encode('ascii', errors='replace').decode('ascii')
+            except Exception:
+                pass
+            
+            cleaned_entries.append(cleaned_entry)
+        
+        self._menu_entries = cleaned_entries
+    def _check_terminal_size(self) -> bool:
+        """Check if terminal size is sufficient"""
+        try:
+            lines = self._num_lines()
+            cols = self._num_cols()
+            return lines >= MIN_TERMINAL_LINES and cols >= MIN_TERMINAL_COLS
+        except Exception as e:
+            logger.warning(f"Failed to check terminal size: {str(e)}")
+            # Assume terminal is sufficient if we can't check
+            return True
+    def _wait_for_terminal_resize(self) -> None:
+        """Wait for terminal to be resized to sufficient size"""
+        # pylint: disable=unsubscriptable-object
+        assert self._codename_to_terminal_code is not None
+        assert self._tty_out is not None
+        
+        while not self._check_terminal_size():
+            try:
+                lines = self._num_lines()
+                cols = self._num_cols()
+                self._tty_out.write(self._codename_to_terminal_code["clear"])
+                self._tty_out.write("Terminal size is too small!\n")
+                self._tty_out.write(f"Current: {cols}x{lines}\n")
+                self._tty_out.write(f"Required: {MIN_TERMINAL_COLS}x{MIN_TERMINAL_LINES}\n")
+                self._tty_out.write("Please resize your terminal and press any key...\n")
+                self._tty_out.flush()
+                
+                # Wait for any key press
+                self._read_next_key()
+            except Exception as e:
+                logger.error(f"Error in wait_for_terminal_resize: {str(e)}")
+                time.sleep(0.5)
 
     def show(self) -> Optional[Union[int, Tuple[int, ...]]]:
         def init_signal_handling() -> None:
@@ -1500,10 +1654,30 @@ class TerminalMenu:
                 else:
                     self._paint_before_next_read = True
 
+            def handle_sigint(signum: int, frame: Optional[FrameType]) -> None:
+                # pylint: disable=unused-argument
+                logger.info("Received SIGINT, exiting gracefully")
+                nonlocal menu_was_interrupted
+                menu_was_interrupted = True
+                # Raise KeyboardInterrupt to exit the main loop
+                raise KeyboardInterrupt
+
+            def handle_sigterm(signum: int, frame: Optional[FrameType]) -> None:
+                # pylint: disable=unused-argument
+                logger.info("Received SIGTERM, exiting gracefully")
+                nonlocal menu_was_interrupted
+                menu_was_interrupted = True
+                # Raise SystemExit to exit the main loop
+                raise SystemExit
+
             signal.signal(signal.SIGWINCH, handle_sigwinch)
+            signal.signal(signal.SIGINT, handle_sigint)
+            signal.signal(signal.SIGTERM, handle_sigterm)
 
         def reset_signal_handling() -> None:
             signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
         def remove_letter_keys(menu_action_to_keys: Dict[str, Set[Optional[str]]]) -> None:
             letter_keys = frozenset(string.ascii_lowercase) | frozenset(" ")
@@ -1512,18 +1686,25 @@ class TerminalMenu:
 
         # pylint: disable=unsubscriptable-object
         assert self._codename_to_terminal_code is not None
-        self._init_term()
-        if self._preselected_indices is None:
-            self._selection.clear()
-        self._chosen_accept_key = None
-        self._chosen_menu_indices = None
-        self._chosen_menu_index = None
-        assert self._tty_out is not None
-        if self._title_lines:
-            # `print_menu` expects the cursor on the first menu item -> reserve one line for the title
-            self._tty_out.write(len(self._title_lines) * self._codename_to_terminal_code["cursor_down"])
-        menu_was_interrupted = False
+        
         try:
+            self._init_term()
+            
+            # Check terminal size
+            if not self._check_terminal_size():
+                self._wait_for_terminal_resize()
+            
+            if self._preselected_indices is None:
+                self._selection.clear()
+            self._chosen_accept_key = None
+            self._chosen_menu_indices = None
+            self._chosen_menu_index = None
+            assert self._tty_out is not None
+            if self._title_lines:
+                # `print_menu` expects the cursor on the first menu item -> reserve one line for the title
+                self._tty_out.write(len(self._title_lines) * self._codename_to_terminal_code["cursor_down"])
+            menu_was_interrupted = False
+            
             init_signal_handling()
             menu_action_to_keys = {
                 "menu_up": set(("up", "ctrl-k", "ctrl-p", "k")),
@@ -1538,90 +1719,138 @@ class TerminalMenu:
                 "search_start": set((self._search_key,)),
                 "backspace": set(("backspace",)),
             }  # type: Dict[str, Set[Optional[str]]]
+            
             while True:
-                self._paint_menu()
-                current_menu_action_to_keys = copy.deepcopy(menu_action_to_keys)
-                next_key = self._read_next_key(ignore_case=False)
-                if self._search or self._search_key is None:
-                    remove_letter_keys(current_menu_action_to_keys)
-                else:
-                    next_key = next_key.lower()
-                if self._search_key is not None and not self._search and next_key in self._shortcut_keys:
-                    shortcut_menu_index = self._shortcut_keys.index(next_key)
-                    if self._exit_on_shortcut:
-                        self._selection.add(shortcut_menu_index)
-                        break
+                try:
+                    self._paint_menu()
+                    current_menu_action_to_keys = copy.deepcopy(menu_action_to_keys)
+                    next_key = self._read_next_key(ignore_case=False)
+                    
+                    if not next_key:
+                        continue  # Skip empty keys
+                    
+                    if self._search or self._search_key is None:
+                        remove_letter_keys(current_menu_action_to_keys)
                     else:
-                        if self._multi_select:
-                            self._selection.toggle(shortcut_menu_index)
-                        else:
-                            self._view.active_menu_index = shortcut_menu_index
-                elif next_key in current_menu_action_to_keys["menu_up"]:
-                    self._view.decrement_active_index()
-                elif next_key in current_menu_action_to_keys["menu_down"]:
-                    self._view.increment_active_index()
-                elif next_key in current_menu_action_to_keys["menu_page_up"]:
-                    self._view.page_up()
-                elif next_key in current_menu_action_to_keys["menu_page_down"]:
-                    self._view.page_down()
-                elif next_key in current_menu_action_to_keys["menu_start"]:
-                    self._view.active_displayed_index = 0
-                elif next_key in current_menu_action_to_keys["menu_end"]:
-                    self._view.active_displayed_index = self._view.max_displayed_index
-                elif self._multi_select and next_key in current_menu_action_to_keys["multi_select"]:
-                    if self._view.active_menu_index is not None:
-                        self._selection.toggle(self._view.active_menu_index)
-                elif next_key in current_menu_action_to_keys["accept"]:
-                    if self._view.active_menu_index is not None:
-                        if (
-                            self._multi_select_select_on_accept
-                            or self._multi_select is False
-                            or (not self._selection and self._multi_select_empty_ok is False)
-                        ):
-                            self._selection.add(self._view.active_menu_index)
-                    self._chosen_accept_key = next_key
-                    break
-                elif next_key in current_menu_action_to_keys["quit"]:
-                    if not self._search:
-                        menu_was_interrupted = True
+                        next_key = next_key.lower()
+                    
+                    if self._search_key is not None and not self._search and next_key in self._shortcut_keys:
+                        try:
+                            shortcut_menu_index = self._shortcut_keys.index(next_key)
+                            if self._exit_on_shortcut:
+                                self._selection.add(shortcut_menu_index)
+                                break
+                            else:
+                                if self._multi_select:
+                                    self._selection.toggle(shortcut_menu_index)
+                                else:
+                                    self._view.active_menu_index = shortcut_menu_index
+                        except ValueError:
+                            logger.warning(f"Invalid shortcut key: {next_key}")
+                    elif next_key in current_menu_action_to_keys["menu_up"]:
+                        self._view.decrement_active_index()
+                    elif next_key in current_menu_action_to_keys["menu_down"]:
+                        self._view.increment_active_index()
+                    elif next_key in current_menu_action_to_keys["menu_page_up"]:
+                        self._view.page_up()
+                    elif next_key in current_menu_action_to_keys["menu_page_down"]:
+                        self._view.page_down()
+                    elif next_key in current_menu_action_to_keys["menu_start"]:
+                        try:
+                            self._view.active_displayed_index = 0
+                        except Exception as e:
+                            logger.warning(f"Failed to set active display index to 0: {str(e)}")
+                    elif next_key in current_menu_action_to_keys["menu_end"]:
+                        try:
+                            self._view.active_displayed_index = self._view.max_displayed_index
+                        except Exception as e:
+                            logger.warning(f"Failed to set active display index to max: {str(e)}")
+                    elif self._multi_select and next_key in current_menu_action_to_keys["multi_select"]:
+                        if self._view.active_menu_index is not None:
+                            try:
+                                self._selection.toggle(self._view.active_menu_index)
+                            except Exception as e:
+                                logger.warning(f"Failed to toggle selection: {str(e)}")
+                    elif next_key in current_menu_action_to_keys["accept"]:
+                        if self._view.active_menu_index is not None:
+                            try:
+                                if (
+                                    self._multi_select_select_on_accept
+                                    or self._multi_select is False
+                                    or (not self._selection and self._multi_select_empty_ok is False)
+                                ):
+                                    self._selection.add(self._view.active_menu_index)
+                            except Exception as e:
+                                logger.warning(f"Failed to add selection: {str(e)}")
+                        self._chosen_accept_key = next_key
                         break
-                    else:
-                        self._search.search_text = None
-                elif not self._search:
-                    if next_key in current_menu_action_to_keys["search_start"] or (
-                        self._search_key is None and next_key == DEFAULT_SEARCH_KEY
-                    ):
-                        self._search.search_text = ""
-                    elif self._search_key is None:
-                        self._search.search_text = next_key
-                else:
-                    assert self._search.search_text is not None
-                    if next_key in ("backspace",):
-                        if self._search.search_text != "":
-                            self._search.search_text = self._search.search_text[:-1]
+                    elif next_key in current_menu_action_to_keys["quit"]:
+                        if not self._search:
+                            menu_was_interrupted = True
+                            break
                         else:
                             self._search.search_text = None
-                    elif wcswidth(next_key) >= 0 and not (
-                        next_key in current_menu_action_to_keys["search_start"] and self._search.search_text == ""
-                    ):
-                        # Only append `next_key` if it is a printable character and the first character is not the
-                        # `search_start` key
-                        self._search.search_text += next_key
+                    elif not self._search:
+                        if next_key in current_menu_action_to_keys["search_start"] or (
+                            self._search_key is None and next_key == DEFAULT_SEARCH_KEY
+                        ):
+                            self._search.search_text = ""
+                        elif self._search_key is None:
+                            self._search.search_text = next_key
+                    else:
+                        assert self._search.search_text is not None
+                        if next_key in ("backspace",):
+                            if self._search.search_text != "":
+                                self._search.search_text = self._search.search_text[:-1]
+                            else:
+                                self._search.search_text = None
+                        elif wcswidth(next_key) >= 0 and not (
+                            next_key in current_menu_action_to_keys["search_start"] and self._search.search_text == ""
+                        ):
+                            # Only append `next_key` if it is a printable character and the first character is not the
+                            # `search_start` key
+                            self._search.search_text += next_key
+                except Exception as e:
+                    logger.error(f"Error in main menu loop: {str(e)}", exc_info=True)
+                    # Continue the loop instead of crashing
+                    time.sleep(0.1)
         except KeyboardInterrupt as e:
             if self._raise_error_on_interrupt:
                 raise e
             menu_was_interrupted = True
+        except SystemExit:
+            menu_was_interrupted = True
+        except Exception as e:
+            logger.error(f"Unexpected error in show() method: {str(e)}", exc_info=True)
+            menu_was_interrupted = True
         finally:
-            reset_signal_handling()
-            self._clear_menu()
-            self._reset_term()
+            try:
+                reset_signal_handling()
+            except Exception as e:
+                logger.warning(f"Failed to reset signal handling: {str(e)}")
+            
+            try:
+                self._clear_menu()
+            except Exception as e:
+                logger.warning(f"Failed to clear menu: {str(e)}")
+            
+            try:
+                self._reset_term()
+            except Exception as e:
+                logger.warning(f"Failed to reset terminal: {str(e)}")
+        
         if not menu_was_interrupted:
-            chosen_menu_indices = self._selection.selected_menu_indices
-            if chosen_menu_indices:
-                if self._multi_select:
-                    self._chosen_menu_indices = chosen_menu_indices
-                else:
-                    self._chosen_menu_index = chosen_menu_indices[0]
+            try:
+                chosen_menu_indices = self._selection.selected_menu_indices
+                if chosen_menu_indices:
+                    if self._multi_select:
+                        self._chosen_menu_indices = chosen_menu_indices
+                    else:
+                        self._chosen_menu_index = chosen_menu_indices[0]
+            except Exception as e:
+                logger.error(f"Error getting chosen menu indices: {str(e)}", exc_info=True)
+                return None
+        
         return self._chosen_menu_indices if self._multi_select else self._chosen_menu_index
 
     @property
@@ -1800,6 +2029,36 @@ def get_argumentparser() -> argparse.ArgumentParser:
         dest="preview_title",
         default=DEFAULT_PREVIEW_TITLE,
         help='title of the preview window (default: "%(default)s")',
+    )
+    parser.add_argument(
+        "--preview-max-output-size",
+        action="store",
+        dest="preview_max_output_size",
+        type=int,
+        default=10 * 1024 * 1024,
+        help="maximum size of preview command output in bytes (default: 10MB)",
+    )
+    parser.add_argument(
+        "--preview-timeout",
+        action="store",
+        dest="preview_timeout",
+        type=float,
+        default=5.0,
+        help="timeout for preview command execution in seconds (default: 5.0)",
+    )
+    parser.add_argument(
+        "--log-level",
+        action="store",
+        dest="log_level",
+        default="WARNING",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        help="logging level (default: WARNING)",
+    )
+    parser.add_argument(
+        "--log-file",
+        action="store",
+        dest="log_file",
+        help="path to log file (default: None, logs to console)",
     )
     parser.add_argument(
         "--search-highlight-style",
@@ -2026,6 +2285,10 @@ def main() -> None:
             preview_command=args.preview_command,
             preview_size=args.preview_size,
             preview_title=args.preview_title,
+            preview_max_output_size=args.preview_max_output_size,
+            preview_timeout=args.preview_timeout,
+            log_level=args.log_level,
+            log_file=args.log_file,
             search_case_sensitive=args.case_sensitive,
             search_highlight_style=args.search_highlight_style,
             search_key=args.search_key,
